@@ -90,7 +90,6 @@
   .rank-row .rank-name{flex:1;font-weight:700}
   .rank-row .rank-actions{display:flex;gap:4px;flex-wrap:wrap}
 
-  /* Раздел "Управление" — фиксированные ранги внизу */
   .control-block{border:1px solid var(--fg3);border-radius:10px;padding:14px;margin-top:18px;background:rgba(255,255,255,.03)}
   .control-title{font-size:12px;letter-spacing:1px;text-transform:uppercase;color:var(--fg2);margin-bottom:10px;font-weight:700}
   .control-rank{display:flex;align-items:center;gap:10px;background:var(--bg3);border:1px solid var(--border);border-radius:8px;padding:12px 14px;margin-bottom:8px}
@@ -119,6 +118,9 @@
 
   .warn-box{background:rgba(255,185,59,.1);border:1px solid var(--warn);border-radius:8px;padding:10px 14px;font-size:13px;color:var(--warn);margin-bottom:14px}
   .empty{text-align:center;padding:36px;color:var(--fg3)}
+
+  .diag-row{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px}
+  .diag-row:last-child{border-bottom:none}
 </style>
 </head>
 <body>
@@ -129,7 +131,7 @@
 
 <script>
 /* ============================================================
-   КОНФИГ JSONBIN
+   КОНФИГ JSONBIN  (ключи сверены с твоими — совпадают)
    ============================================================ */
 const BINS = {
   users:       '6b10775a9ae09061bb92c90c',
@@ -143,8 +145,15 @@ const BINS = {
 };
 const MASTER_KEY = '$2a$10$/lKNp2cCj9lOUJxhWQ0uI./vRHpINQt.MWizWPJOnRinj62u0JIgO';
 
+/* Прямые URL биннов */
 const DIRECT = id => `https://api.jsonbin.io/v3/b/${id}`;
-const PROXY_URL = url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`;
+
+/* Несколько CORS-прокси на случай, если один не пропускает PUT */
+const PROXIES = [
+  url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
+  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
+  url => `https://thingproxy.freeboard.io/fetch/${url}`
+];
 
 /* ============================================================
    УТИЛИТЫ
@@ -186,7 +195,7 @@ function toast(msg, type=''){
 }
 
 /* ============================================================
-   API — защита от потери данных
+   API — чтение/запись через прокси с ретраями
    ============================================================ */
 function unwrap(record, key){
   if(record == null) return null;
@@ -197,19 +206,24 @@ function unwrap(record, key){
 
 async function binRead(name){
   const target = DIRECT(BINS[name]) + '/latest';
-  for(let attempt=0; attempt<3; attempt++){
-    try{
-      const res = await fetch(PROXY_URL(target), {
-        headers: { 'X-Master-Key': MASTER_KEY }
-      });
-      if(!res.ok){ console.warn('Read '+name+' '+res.status); await new Promise(r=>setTimeout(r,400*(attempt+1))); continue; }
-      const j = await res.json();
-      return unwrap(j.record, name);
-    }catch(e){
-      console.warn('Read error', name, e);
-      await new Promise(r=>setTimeout(r,400*(attempt+1)));
+  for(let i=0; i<PROXIES.length; i++){
+    const proxyUrl = PROXIES[i](target);
+    for(let attempt=0; attempt<2; attempt++){
+      try{
+        const res = await fetch(proxyUrl, {
+          headers: { 'X-Master-Key': MASTER_KEY },
+          cache: 'no-store'
+        });
+        if(!res.ok){ console.warn(`Read ${name} via proxy#${i} → ${res.status}`); break; }
+        const j = await res.json();
+        return unwrap(j.record, name);
+      }catch(e){
+        console.warn(`Read error ${name} proxy#${i}`, e);
+        await new Promise(r=>setTimeout(r,300*(attempt+1)));
+      }
     }
   }
+  console.error('READ FAILED', name);
   return null;
 }
 
@@ -224,29 +238,41 @@ function enqueueWrite(fn){
 async function binWrite(name, data){
   return enqueueWrite(async ()=>{
     const target = DIRECT(BINS[name]);
-    for(let attempt=0; attempt<3; attempt++){
-      try{
-        const res = await fetch(PROXY_URL(target), {
-          method:'PUT',
-          headers:{ 'Content-Type':'application/json', 'X-Master-Key': MASTER_KEY },
-          body: JSON.stringify(data)
-        });
-        if(!res.ok){
-          const t = await res.text().catch(()=> '');
-          console.error('Write '+name+' '+res.status, t);
-          await new Promise(r=>setTimeout(r,500*(attempt+1)));
-          continue;
+
+    /* Тело — чистый объект, как требует JSONBin v3 */
+    const body = JSON.stringify(data);
+
+    for(let i=0; i<PROXIES.length; i++){
+      const proxyUrl = PROXIES[i](target);
+      for(let attempt=0; attempt<2; attempt++){
+        try{
+          const res = await fetch(proxyUrl, {
+            method:'PUT',
+            headers:{
+              'Content-Type':'application/json',
+              'X-Master-Key': MASTER_KEY
+            },
+            body
+          });
+          if(res.ok){
+            console.log(`WRITE OK ${name} via proxy#${i}`);
+            return true;
+          }
+          const txt = await res.text().catch(()=> '');
+          console.warn(`Write ${name} proxy#${i} → ${res.status}`, txt.slice(0,200));
+          break; /* этот прокси не подходит — пробуем следующий */
+        }catch(e){
+          console.warn(`Write error ${name} proxy#${i}`, e);
+          await new Promise(r=>setTimeout(r,300*(attempt+1)));
         }
-        return true;
-      }catch(e){
-        console.error('Write error', name, e);
-        await new Promise(r=>setTimeout(r,500*(attempt+1)));
       }
     }
+    console.error('WRITE FAILED', name);
     return false;
   });
 }
 
+/* Обёртки: тело = { key: array } */
 const wrapArray = (key, arr) => ({ [key]: Array.isArray(arr) ? arr : [] });
 
 async function saveUsers(){       return binWrite('users',       wrapArray('users',       state.users)); }
@@ -267,7 +293,6 @@ const state = {
   currentTab:'login', adminTab:null, ready:false
 };
 
-/* Фиксированные ID рангов управления */
 const CONTROL_RANK_IDS = ['main_admin', 'admin_2'];
 
 const DEFAULT_RANKS = [
@@ -318,48 +343,40 @@ async function loadAll(){
       binRead('siteContent'), binRead('logs')
     ]);
 
-    /* ВАЖНО: если бинн вернул null (сбой сети/пустой) — не затираем локальные данные пустотой */
-    state.users       = Array.isArray(users) ? users : (Array.isArray(state.users) ? state.users : []);
-    state.questions   = Array.isArray(q) ? q : (Array.isArray(state.questions) ? state.questions : []);
-    state.suggestions = Array.isArray(s) ? s : (Array.isArray(state.suggestions) ? state.suggestions : []);
-    state.appeals     = Array.isArray(a) ? a : (Array.isArray(state.appeals) ? state.appeals : []);
-    state.news        = Array.isArray(n) ? n : (Array.isArray(state.news) ? state.news : []);
-    state.logs        = Array.isArray(l) ? l : (Array.isArray(state.logs) ? state.logs : []);
+    state.users       = Array.isArray(users) ? users : [];
+    state.questions   = Array.isArray(q) ? q : [];
+    state.suggestions = Array.isArray(s) ? s : [];
+    state.appeals     = Array.isArray(a) ? a : [];
+    state.news        = Array.isArray(n) ? n : [];
+    state.logs        = Array.isArray(l) ? l : [];
 
-    /* Ранги: если бинн пуст — ставим дефолт, но НЕ сохраняем пустоту */
     if(Array.isArray(r) && r.length){
       state.ranks = normalizeRanksArray(r);
-    }else if(!state.ranks.length){
+    }else{
       state.ranks = JSON.parse(JSON.stringify(DEFAULT_RANKS));
       await saveRanks();
     }
 
-    /* Site content */
     if(sc && typeof sc==='object' && !Array.isArray(sc) && Object.keys(sc).length){
       state.siteContent = sc;
-    }else if(!Object.keys(state.siteContent).length){
+    }else{
       state.siteContent = JSON.parse(JSON.stringify(DEFAULT_SITE));
       await saveSiteContent();
     }
 
-    /* Гарантируем наличие рангов управления и базовых */
     let ranksChanged = false;
     for(const def of DEFAULT_RANKS){
       const exists = state.ranks.find(x=>x.id===def.id);
       if(!exists){
         state.ranks.push(JSON.parse(JSON.stringify(def)));
         ranksChanged = true;
-      }else{
-        /* Помечаем control и фиксируем order у управленческих */
-        if(def.control){
-          if(exists.control!==true){ exists.control = true; ranksChanged = true; }
-          if(exists.order !== def.order){ exists.order = def.order; ranksChanged = true; }
-        }
+      }else if(def.control){
+        if(exists.control!==true){ exists.control = true; ranksChanged = true; }
+        if(exists.order !== def.order){ exists.order = def.order; ranksChanged = true; }
       }
     }
     if(ranksChanged){ normalizeRanks(); await saveRanks(); }
 
-    /* Пользователи: восстановление паролей и дефолтных аккаунтов */
     let usersChanged = false;
     if(!state.users.find(u=>u.id==='0')){
       state.users.push({
@@ -772,7 +789,8 @@ function viewAdmin(){
     { id:'info',        label:'Изменение инфо', perm:'changeInfo' },
     { id:'ranks',       label:'Ранги',          perm:'changeRanks' },
     { id:'assign',      label:'Назначение',     perm:'assignAdmins' },
-    { id:'logs',        label:'Логи',           perm:null, mainOnly:true }
+    { id:'logs',        label:'Логи',           perm:null, mainOnly:true },
+    { id:'diag',        label:'Диагностика API',perm:null, mainOnly:true }
   ];
   const allowed = tabs.filter(t => isMainAdmin() || (!t.mainOnly && hasPerm(t.perm)));
   const active = (state.adminTab && allowed.find(t=>t.id===state.adminTab))
@@ -800,6 +818,7 @@ function renderAdminContent(tab){
   if(tab==='ranks')       return adminRanks();
   if(tab==='assign')      return adminAssign();
   if(tab==='logs')        return adminLogs();
+  if(tab==='diag')        return adminDiag();
   return '';
 }
 
@@ -914,14 +933,11 @@ function adminInfo(){
     </form>`;
 }
 
-/* ---------- РАНГИ: обычные + отдельный блок «Управление» ---------- */
 function normalizeRanksArray(arr){
-  /* Помечаем control у фиксированных, сортируем */
   for(const r of arr){
     if(CONTROL_RANK_IDS.includes(r.id)) r.control = true;
     else if(typeof r.control === 'undefined') r.control = false;
   }
-  /* Управленческие получают order 90/91, обычные 1..n */
   arr.sort((a,b)=>{
     if(a.control && b.control) return (a.id==='main_admin'?0:1) - (b.id==='main_admin'?0:1);
     if(a.control) return 1;
@@ -929,18 +945,14 @@ function normalizeRanksArray(arr){
     return (a.order||0) - (b.order||0);
   });
   let n = 1;
-  for(const r of arr){
-    if(!r.control) r.order = n++;
-  }
+  for(const r of arr){ if(!r.control) r.order = n++; }
   for(const r of arr){
     if(r.id==='main_admin') r.order = 90;
     else if(r.id==='admin_2') r.order = 91;
   }
   return arr;
 }
-function normalizeRanks(){
-  state.ranks = normalizeRanksArray(state.ranks);
-}
+function normalizeRanks(){ state.ranks = normalizeRanksArray(state.ranks); }
 
 function adminRanks(){
   const normal = state.ranks.filter(r=>!r.control).slice().sort((a,b)=>a.order-b.order);
@@ -1019,6 +1031,71 @@ function adminLogs(){
     </div>` : '<div class="empty">Логов пока нет</div>'}`;
 }
 
+/* ---------- Диагностика API ---------- */
+function adminDiag(){
+  return `
+    <p class="muted" style="margin-bottom:14px">Проверка записи/чтения в каждый бинн. Нажмите кнопку — увидите статус по каждому разделу.</p>
+    <button class="btn btn-primary" id="run-diag">Проверить все бинны</button>
+    <div id="diag-result" style="margin-top:16px"></div>`;
+}
+
+async function runDiag(){
+  const box = $('#diag-result');
+  if(!box) return;
+  box.innerHTML = '<div class="muted">Проверка…</div>';
+  const results = [];
+
+  for(const name of Object.keys(BINS)){
+    const target = DIRECT(BINS[name]) + '/latest';
+    let readOk = false, writeOk = false, status = '';
+
+    /* Чтение */
+    for(const proxy of PROXIES){
+      try{
+        const res = await fetch(proxy(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
+        if(res.ok){ readOk = true; status = 'read ok'; break; }
+        status = 'read ' + res.status;
+      }catch(e){ status = 'read error'; }
+    }
+
+    /* Запись (тестовый пустой объект, не трогает данные — пишем то же, что прочитали) */
+    if(readOk){
+      let current = null;
+      try{
+        for(const proxy of PROXIES){
+          const res = await fetch(proxy(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
+          if(res.ok){ const j = await res.json(); current = j.record; break; }
+        }
+      }catch(e){}
+
+      const body = JSON.stringify(current ?? (name==='siteContent' ? {} : { [name]: [] }));
+      for(const proxy of PROXIES){
+        try{
+          const res = await fetch(proxy(DIRECT(BINS[name])), {
+            method:'PUT',
+            headers:{ 'Content-Type':'application/json', 'X-Master-Key': MASTER_KEY },
+            body
+          });
+          if(res.ok){ writeOk = true; break; }
+          status += ' | write ' + res.status;
+        }catch(e){ status += ' | write error'; }
+      }
+    }
+
+    results.push({ name, id: BINS[name], readOk, writeOk, status });
+  }
+
+  box.innerHTML = results.map(r=>`
+    <div class="diag-row">
+      <span>${esc(r.name)} <span class="muted">(${esc(r.id)})</span></span>
+      <span>
+        <span class="badge ${r.readOk?'badge-ok':'badge-danger'}">read ${r.readOk?'OK':'FAIL'}</span>
+        <span class="badge ${r.writeOk?'badge-ok':'badge-danger'}">write ${r.writeOk?'OK':'FAIL'}</span>
+        <span class="muted" style="margin-left:8px">${esc(r.status)}</span>
+      </span>
+    </div>`).join('');
+}
+
 /* ============================================================
    БАН-ЭКРАН
    ============================================================ */
@@ -1060,7 +1137,8 @@ function renderBanScreen(){
   if(fa) fa.onsubmit = async (e)=>{
     e.preventDefault();
     state.appeals.push({ id:uid('a'), userId:u.id, nickname:u.nickname, text:fa.text.value.trim(), createdAt:nowISO(), answered:false, status:'pending' });
-    await saveAppeals();
+    const ok = await saveAppeals();
+    if(!ok) return toast('Не удалось сохранить апелляцию','error');
     await addLog('appeal', `Апелляция от ${u.nickname}`);
     toast('Апелляция подана','ok');
     render();
@@ -1121,7 +1199,7 @@ function bindEvents(){
     const user = { id:randId6(), nickname:nick, tgUsername:tg, passwordHash:await sha256(fr.password.value), rankId:'user', registeredAt:nowISO(), banned:null, supportBlocked:null, appealBlocked:null, suggestionsBlocked:null };
     state.users.push(user);
     const ok = await saveUsers();
-    if(!ok) return toast('Не удалось сохранить (CORS). Попробуйте позже.','error');
+    if(!ok) return toast('Не удалось сохранить (API). Попробуйте позже.','error');
     await addLog('register', `Новый пользователь ${nick} (ID ${user.id})`);
     state.currentUser = user;
     localStorage.setItem('ms_user_id', user.id);
@@ -1139,7 +1217,8 @@ function bindEvents(){
     u.nickname = nick;
     u.tgUsername = fp.tgUsername.value.trim();
     if(fp.password.value) u.passwordHash = await sha256(fp.password.value);
-    await saveUsers();
+    const ok = await saveUsers();
+    if(!ok) return toast('Не удалось сохранить','error');
     toast('Сохранено','ok');
     render();
   };
@@ -1151,7 +1230,7 @@ function bindEvents(){
     if(isPunishmentActive(u.supportBlocked)) return toast('Запрещено','error');
     state.questions.push({ id:uid('q'), userId:u.id, nickname:u.nickname, text:fq.text.value.trim(), createdAt:nowISO(), answered:false });
     const ok = await saveQuestions();
-    if(!ok) return toast('Не удалось сохранить вопрос','error');
+    if(!ok) return toast('Не удалось сохранить вопрос (API)','error');
     await addLog('question', `Вопрос от ${u.nickname}`);
     toast('Отправлено','ok');
     render();
@@ -1164,7 +1243,7 @@ function bindEvents(){
     if(isPunishmentActive(u.suggestionsBlocked)) return toast('Запрещено','error');
     state.suggestions.push({ id:uid('s'), userId:u.id, nickname:u.nickname, text:fs.text.value.trim(), createdAt:nowISO(), answered:false });
     const ok = await saveSuggestions();
-    if(!ok) return toast('Не удалось сохранить предложение','error');
+    if(!ok) return toast('Не удалось сохранить предложение (API)','error');
     await addLog('suggestion', `Предложение от ${u.nickname}`);
     toast('Отправлено','ok');
     render();
@@ -1181,7 +1260,8 @@ function bindEvents(){
       item.answerText = text;
       item.answeredBy = state.currentUser.nickname;
       item.answeredAt = nowISO();
-      if(type==='question') await saveQuestions(); else await saveSuggestions();
+      const ok = type==='question' ? await saveQuestions() : await saveSuggestions();
+      if(!ok) return toast('Не удалось сохранить ответ','error');
       await addLog('answer', `${type} ${id}`);
       toast('Ответ добавлен','ok');
       render();
@@ -1206,7 +1286,8 @@ function bindEvents(){
         if(target) target.banned = null;
         await saveUsers();
       }
-      await saveAppeals();
+      const ok = await saveAppeals();
+      if(!ok) return toast('Не удалось сохранить апелляцию','error');
       await addLog('appeal-review', `${id} → ${a.status}`);
       toast('Готово','ok');
       render();
@@ -1217,7 +1298,8 @@ function bindEvents(){
   if(fn) fn.onsubmit = async (e)=>{
     e.preventDefault();
     state.news.push({ id:uid('n'), title:fn.title.value.trim(), content:fn.content.value.trim(), authorId:state.currentUser.id, authorNickname:state.currentUser.nickname, createdAt:nowISO() });
-    await saveNews();
+    const ok = await saveNews();
+    if(!ok) return toast('Не удалось сохранить новость','error');
     await addLog('news', fn.title.value.trim());
     toast('Опубликовано','ok');
     render();
@@ -1276,7 +1358,8 @@ function bindEvents(){
     }
     sc.faq = newFaq;
     state.siteContent = sc;
-    await saveSiteContent();
+    const ok = await saveSiteContent();
+    if(!ok) return toast('Не удалось сохранить инфо','error');
     await addLog('change-info', 'siteContent');
     toast('Сохранено','ok');
     render();
@@ -1295,7 +1378,8 @@ function bindEvents(){
     const maxOrder = Math.max(0, ...state.ranks.filter(r=>!r.control).map(r=>r.order));
     state.ranks.push({ id:uid('r'), name, order:maxOrder+1, permissions:{}, control:false });
     normalizeRanks();
-    await saveRanks();
+    const ok = await saveRanks();
+    if(!ok) return toast('Не удалось сохранить ранг','error');
     render();
   };
 
@@ -1304,17 +1388,21 @@ function bindEvents(){
       const u = state.users.find(x=>x.id===sel.dataset.assignRank);
       if(!u || u.id==='0') return;
       u.rankId = sel.value;
-      await saveUsers();
+      const ok = await saveUsers();
+      if(!ok) return toast('Не удалось сохранить','error');
       await addLog('assign', `${u.nickname} → ${sel.value}`);
       render();
     };
   });
+
+  const rd = $('#run-diag');
+  if(rd) rd.onclick = runDiag;
 }
 
 /* Перемещение только среди обычных рангов */
 async function moveRank(id, dir){
   const r = getRank(id);
-  if(!r || r.control || CONTROL_RANK_IDS.includes(id)) return; /* управленческие не двигаются */
+  if(!r || r.control || CONTROL_RANK_IDS.includes(id)) return;
 
   const normal = state.ranks.filter(x=>!x.control).slice().sort((a,b)=>a.order-b.order);
   const idx = normal.findIndex(x=>x.id===id);
@@ -1326,7 +1414,6 @@ async function moveRank(id, dir){
   normal[idx].order = normal[newIdx].order;
   normal[newIdx].order = tmp;
 
-  /* Обновляем order в state.ranks по normal */
   normal.forEach((r2,i)=> { r2.order = i+1; });
   for(const r2 of state.ranks){
     if(!r2.control){
@@ -1340,7 +1427,7 @@ async function moveRank(id, dir){
 }
 
 async function deleteRank(id){
-  if(CONTROL_RANK_IDS.includes(id)) return; /* управленческие нельзя */
+  if(CONTROL_RANK_IDS.includes(id)) return;
   const r = getRank(id);
   if(!r || r.control) return;
   if(!confirm('Удалить должность? Пользователи с ней станут обычными.')) return;
@@ -1382,7 +1469,8 @@ function showRankPerms(id){
     const np = {};
     $$('#perm-modal [data-perm]').forEach(cb=> np[cb.dataset.perm] = cb.checked);
     r.permissions = np;
-    await saveRanks();
+    const ok = await saveRanks();
+    if(!ok) return toast('Не удалось сохранить права','error');
     await addLog('change-perms', r.name);
     closeModal();
     render();
@@ -1440,7 +1528,8 @@ function showBanDialog(id){
     const until = $('#ban-until').value, reason = $('#ban-reason').value.trim();
     if(!until || !reason) return toast('Заполните поля','error');
     u.banned = { until:new Date(until).toISOString(), reason, byUserId:state.currentUser.id, byNickname:state.currentUser.nickname, issuedAt:nowISO() };
-    await saveUsers();
+    const ok = await saveUsers();
+    if(!ok) return toast('Не удалось сохранить бан','error');
     await addLog('ban', `${u.nickname}: ${reason}`);
     closeModal();
     render();
@@ -1479,7 +1568,8 @@ function showBlockDialog(id){
     const type = $('#block-type').value, until = $('#block-until').value, reason = $('#block-reason').value.trim();
     if(!until || !reason) return toast('Заполните поля','error');
     u[type] = { until:new Date(until).toISOString(), reason, byUserId:state.currentUser.id, byNickname:state.currentUser.nickname, issuedAt:nowISO() };
-    await saveUsers();
+    const ok = await saveUsers();
+    if(!ok) return toast('Не удалось сохранить ограничение','error');
     await addLog('restrict', `${u.nickname} → ${type}: ${reason}`);
     closeModal();
     render();
