@@ -142,7 +142,7 @@ function toast(msg, type=''){
 }
 
 /* ============================================================
-   КОНФИГ JSONBIN (упрощенный, без воркера)
+   КОНФИГ JSONBIN (через CORS-прокси)
    ============================================================ */
 const BINS = {
   users:       '6b10775a9ae09061bb92c90c',
@@ -156,8 +156,11 @@ const BINS = {
 };
 const MASTER_KEY = '$2a$10$/lKNp2cCj9lOUJxhWQ0uI./vRHpINQt.MWizWPJOnRinj62u0JIgO';
 
-// Прямой URL к JSONBin
-const DIRECT = id => `https://api.jsonbin.io/v3/b/${id}`;
+// Публичный CORS-прокси (corsproxy.io)
+const DIRECT = id => {
+  const target = `https://api.jsonbin.io/v3/b/${id}`;
+  return `https://corsproxy.io/?${encodeURIComponent(target)}`;
+};
 
 /* ============================================================
    API
