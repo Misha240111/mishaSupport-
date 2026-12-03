@@ -131,7 +131,7 @@
 
 <script>
 /* ============================================================
-   КОНФИГ JSONBIN  (ключи сверены с твоими — совпадают)
+   КОНФИГ
    ============================================================ */
 const BINS = {
   users:       '6b10775a9ae09061bb92c90c',
@@ -145,15 +145,11 @@ const BINS = {
 };
 const MASTER_KEY = '$2a$10$/lKNp2cCj9lOUJxhWQ0uI./vRHpINQt.MWizWPJOnRinj62u0JIgO';
 
-/* Прямые URL биннов */
-const DIRECT = id => `https://api.jsonbin.io/v3/b/${id}`;
+/* ⚠️ ЗАМЕНИ НА URL СВОЕГО CLOUDFLARE WORKER */
+const PROXY_BASE = 'https://ТВОЙ-ВОРКЕР.workers.dev';
 
-/* Несколько CORS-прокси на случай, если один не пропускает PUT */
-const PROXIES = [
-  url => `https://corsproxy.io/?url=${encodeURIComponent(url)}`,
-  url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
-  url => `https://thingproxy.freeboard.io/fetch/${url}`
-];
+const DIRECT = id => `https://api.jsonbin.io/v3/b/${id}`;
+const PROXY_URL = url => `${PROXY_BASE}/?url=${encodeURIComponent(url)}`;
 
 /* ============================================================
    УТИЛИТЫ
@@ -195,7 +191,7 @@ function toast(msg, type=''){
 }
 
 /* ============================================================
-   API — чтение/запись через прокси с ретраями
+   API — через свой Cloudflare Worker
    ============================================================ */
 function unwrap(record, key){
   if(record == null) return null;
@@ -206,28 +202,23 @@ function unwrap(record, key){
 
 async function binRead(name){
   const target = DIRECT(BINS[name]) + '/latest';
-  for(let i=0; i<PROXIES.length; i++){
-    const proxyUrl = PROXIES[i](target);
-    for(let attempt=0; attempt<2; attempt++){
-      try{
-        const res = await fetch(proxyUrl, {
-          headers: { 'X-Master-Key': MASTER_KEY },
-          cache: 'no-store'
-        });
-        if(!res.ok){ console.warn(`Read ${name} via proxy#${i} → ${res.status}`); break; }
-        const j = await res.json();
-        return unwrap(j.record, name);
-      }catch(e){
-        console.warn(`Read error ${name} proxy#${i}`, e);
-        await new Promise(r=>setTimeout(r,300*(attempt+1)));
-      }
+  for(let attempt=0; attempt<3; attempt++){
+    try{
+      const res = await fetch(PROXY_URL(target), {
+        headers: { 'X-Master-Key': MASTER_KEY },
+        cache: 'no-store'
+      });
+      if(!res.ok){ console.warn('Read '+name+' '+res.status); await new Promise(r=>setTimeout(r,400*(attempt+1))); continue; }
+      const j = await res.json();
+      return unwrap(j.record, name);
+    }catch(e){
+      console.warn('Read error', name, e);
+      await new Promise(r=>setTimeout(r,400*(attempt+1)));
     }
   }
-  console.error('READ FAILED', name);
   return null;
 }
 
-/* Очередь записи, чтобы не было гонок */
 let writeQueue = Promise.resolve();
 function enqueueWrite(fn){
   const run = writeQueue.then(fn, fn);
@@ -238,41 +229,30 @@ function enqueueWrite(fn){
 async function binWrite(name, data){
   return enqueueWrite(async ()=>{
     const target = DIRECT(BINS[name]);
-
-    /* Тело — чистый объект, как требует JSONBin v3 */
     const body = JSON.stringify(data);
-
-    for(let i=0; i<PROXIES.length; i++){
-      const proxyUrl = PROXIES[i](target);
-      for(let attempt=0; attempt<2; attempt++){
-        try{
-          const res = await fetch(proxyUrl, {
-            method:'PUT',
-            headers:{
-              'Content-Type':'application/json',
-              'X-Master-Key': MASTER_KEY
-            },
-            body
-          });
-          if(res.ok){
-            console.log(`WRITE OK ${name} via proxy#${i}`);
-            return true;
-          }
-          const txt = await res.text().catch(()=> '');
-          console.warn(`Write ${name} proxy#${i} → ${res.status}`, txt.slice(0,200));
-          break; /* этот прокси не подходит — пробуем следующий */
-        }catch(e){
-          console.warn(`Write error ${name} proxy#${i}`, e);
-          await new Promise(r=>setTimeout(r,300*(attempt+1)));
+    for(let attempt=0; attempt<3; attempt++){
+      try{
+        const res = await fetch(PROXY_URL(target), {
+          method:'PUT',
+          headers:{ 'Content-Type':'application/json', 'X-Master-Key': MASTER_KEY },
+          body
+        });
+        if(!res.ok){
+          const t = await res.text().catch(()=> '');
+          console.error('Write '+name+' '+res.status, t.slice(0,200));
+          await new Promise(r=>setTimeout(r,500*(attempt+1)));
+          continue;
         }
+        return true;
+      }catch(e){
+        console.error('Write error', name, e);
+        await new Promise(r=>setTimeout(r,500*(attempt+1)));
       }
     }
-    console.error('WRITE FAILED', name);
     return false;
   });
 }
 
-/* Обёртки: тело = { key: array } */
 const wrapArray = (key, arr) => ({ [key]: Array.isArray(arr) ? arr : [] });
 
 async function saveUsers(){       return binWrite('users',       wrapArray('users',       state.users)); }
@@ -333,7 +313,7 @@ const PERMISSIONS = [
 ];
 
 /* ============================================================
-   ЗАГРУЗКА — безопасное слияние
+   ЗАГРУЗКА
    ============================================================ */
 async function loadAll(){
   try{
@@ -1031,10 +1011,9 @@ function adminLogs(){
     </div>` : '<div class="empty">Логов пока нет</div>'}`;
 }
 
-/* ---------- Диагностика API ---------- */
 function adminDiag(){
   return `
-    <p class="muted" style="margin-bottom:14px">Проверка записи/чтения в каждый бинн. Нажмите кнопку — увидите статус по каждому разделу.</p>
+    <p class="muted" style="margin-bottom:14px">Проверка записи/чтения через твой Cloudflare Worker.</p>
     <button class="btn btn-primary" id="run-diag">Проверить все бинны</button>
     <div id="diag-result" style="margin-top:16px"></div>`;
 }
@@ -1049,37 +1028,27 @@ async function runDiag(){
     const target = DIRECT(BINS[name]) + '/latest';
     let readOk = false, writeOk = false, status = '';
 
-    /* Чтение */
-    for(const proxy of PROXIES){
-      try{
-        const res = await fetch(proxy(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
-        if(res.ok){ readOk = true; status = 'read ok'; break; }
-        status = 'read ' + res.status;
-      }catch(e){ status = 'read error'; }
-    }
+    try{
+      const res = await fetch(PROXY_URL(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
+      if(res.ok){ readOk = true; status = 'read ok'; } else status = 'read ' + res.status;
+    }catch(e){ status = 'read error'; }
 
-    /* Запись (тестовый пустой объект, не трогает данные — пишем то же, что прочитали) */
     if(readOk){
       let current = null;
       try{
-        for(const proxy of PROXIES){
-          const res = await fetch(proxy(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
-          if(res.ok){ const j = await res.json(); current = j.record; break; }
-        }
+        const res = await fetch(PROXY_URL(target), { headers:{ 'X-Master-Key': MASTER_KEY }, cache:'no-store' });
+        if(res.ok){ const j = await res.json(); current = j.record; }
       }catch(e){}
 
       const body = JSON.stringify(current ?? (name==='siteContent' ? {} : { [name]: [] }));
-      for(const proxy of PROXIES){
-        try{
-          const res = await fetch(proxy(DIRECT(BINS[name])), {
-            method:'PUT',
-            headers:{ 'Content-Type':'application/json', 'X-Master-Key': MASTER_KEY },
-            body
-          });
-          if(res.ok){ writeOk = true; break; }
-          status += ' | write ' + res.status;
-        }catch(e){ status += ' | write error'; }
-      }
+      try{
+        const res = await fetch(PROXY_URL(DIRECT(BINS[name])), {
+          method:'PUT',
+          headers:{ 'Content-Type':'application/json', 'X-Master-Key': MASTER_KEY },
+          body
+        });
+        if(res.ok){ writeOk = true; } else status += ' | write ' + res.status;
+      }catch(e){ status += ' | write error'; }
     }
 
     results.push({ name, id: BINS[name], readOk, writeOk, status });
@@ -1399,7 +1368,6 @@ function bindEvents(){
   if(rd) rd.onclick = runDiag;
 }
 
-/* Перемещение только среди обычных рангов */
 async function moveRank(id, dir){
   const r = getRank(id);
   if(!r || r.control || CONTROL_RANK_IDS.includes(id)) return;
